@@ -878,12 +878,14 @@ pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         dir.join(format!("{prefix}{number}{ext}"))
     };
     let first = if ext.is_empty() { dir.join(stem) } else { candidate("") };
-    if !exact(&first).exists() {
+    // A junction still takes its name even when the folder it points to is gone.
+    let free = |p: &Path| std::fs::symlink_metadata(exact(p)).is_err();
+    if free(&first) {
         return first;
     }
     (2..)
         .map(|i| candidate(&format!(" ({i})")))
-        .find(|p| !exact(p).exists())
+        .find(|p| free(p))
         .unwrap()
 }
 
@@ -1683,6 +1685,39 @@ mod tests {
         // issue 2875: the confirmation Explorer asks for must stay answered here
         assert_ne!(recycle_flags() & FOF_NOCONFIRMATION.0 as u32, 0);
         assert_ne!(recycle_flags() & FOF_ALLOWUNDO.0 as u32, 0);
+    }
+
+    #[test]
+    fn a_broken_junction_keeps_its_name_when_creating_a_folder() {
+        let dir = scratch("junction-name");
+        let target = dir.join("Target");
+        let link = dir.join("Notes");
+        std::fs::create_dir(&target).unwrap();
+        crate::junction::point(&link, &target).unwrap();
+        std::fs::remove_dir(&target).unwrap();
+        let made = new_folder(&dir, "Notes");
+        let expected = dir.join("Notes (2)");
+        let exists = expected.is_dir();
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert!(!target.exists());
+        std::fs::remove_dir(link).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(made.unwrap(), expected);
+        assert!(exists);
+    }
+
+    #[test]
+    fn a_numbered_junction_with_a_missing_target_also_keeps_its_name() {
+        let dir = scratch("junction-number");
+        let target = dir.join("Target");
+        let link = dir.join("Notes (2).txt");
+        std::fs::write(dir.join("Notes.txt"), b"old").unwrap();
+        crate::junction::point(&link, &target).unwrap();
+        let next = unique_name(&dir, "Notes", ".txt");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        std::fs::remove_dir(link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(next, dir.join("Notes (3).txt"));
     }
 
     #[test]
