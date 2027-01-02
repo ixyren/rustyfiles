@@ -174,15 +174,16 @@ pub struct Planned {
     pub replace: bool,
 }
 
-fn free_name(name: &str, folder: bool, free: impl Fn(&str) -> bool) -> String {
+fn free_name(name: &str, folder: bool, free: impl Fn(&str) -> bool) -> anyhow::Result<String> {
     if free(name) {
-        return name.to_string();
+        return Ok(name.to_string());
     }
     (2u32..10_000)
         // (a folder's name has no extension to keep: "v1.2" becomes "v1.2 (2)")
         .map(|i| if folder { format!("{name} ({i})") } else { rf_core::organize::plan::numbered_name(name, i) })
         .find(|n| free(n))
-        .unwrap_or_else(|| name.to_string())
+        // Going back to the original name would paste into an existing folder even with Keep both.
+        .with_context(|| crate::tr::tr(rf_core::organize::plan::SkipReason::TooManyClashes.text()))
 }
 
 /// Where every item goes under `dest`, and the top-level paths that will be new there. `taken` says whether a path is in use on
@@ -192,8 +193,13 @@ pub fn plan(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool) -> (Vec<
     plan_with(items, dest, taken, Clash::KeepBoth)
 }
 
-/// [`plan`] with what to do about a top-level name that is there already.
+/// [`plan`] with what to do about a top-level name that is there already. No preview if a name could not be found.
 pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, clash: Clash) -> (Vec<Planned>, Vec<PathBuf>) {
+    try_plan_with(items, dest, taken, clash).unwrap_or_default()
+}
+
+/// Both writers need the error before they start, even when the user chose Skip for existing names.
+fn try_plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, clash: Clash) -> anyhow::Result<(Vec<Planned>, Vec<PathBuf>)> {
     // the source's top folder (lower case) -> the name it gets (None: left out); and every top-level name given out in this paste
     // (lower case)
     let mut folders: HashMap<String, Option<String>> = HashMap::new();
@@ -235,7 +241,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
                 let key = candidate.to_string_lossy().to_lowercase();
                 // Only Replace merges into the original folder. Its files do not take names in a new copy.
                 !reserved.contains(&key) && !parents.contains(&key) && (!replace || !taken(&dest.join(candidate)))
-            });
+            })?;
             rel.to_mut().set_file_name(name);
             reserved.insert(rel.to_string_lossy().to_lowercase());
             replace = false;
@@ -245,12 +251,14 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
         let first_lower = first.to_lowercase();
         let folder = is_dir || nested;
         let known = if folder { folders.get(&first_lower).cloned() } else { None };
-        let name = known.unwrap_or_else(|| {
+        let name = if let Some(name) = known {
+            name
+        } else {
             let there = !used.contains(&first_lower) && taken(&dest.join(&first));
             let name = match clash {
                 Clash::Skip if there => None,
                 Clash::Replace => Some(first.clone()),
-                _ => Some(free_name(&first, folder, |n| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n)))),
+                _ => Some(free_name(&first, folder, |n| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n)))?),
             };
             if folder {
                 folders.insert(first_lower.clone(), name.clone());
@@ -261,7 +269,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
                 tops.push(dest.join(n));
             }
             name
-        });
+        };
         let Some(name) = name else { continue };
         let mut path = dest.join(name);
         if nested {
@@ -276,7 +284,7 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             replace,
         });
     }
-    (out, tops)
+    Ok((out, tops))
 }
 
 /// The top-level names of a paste that are already in `dest` (each once, as the source spells them).
@@ -518,7 +526,7 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
     crate::fileops::refuse_look_alike(dest)?;
     let (_, contents) = formats();
     let items = listed_result(data)?;
-    let (planned, arrived) = plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash);
+    let (planned, arrived) = try_plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash)?;
     // (everything left out as the user asked: nothing to do, and nothing went wrong)
     if planned.is_empty() && clash == Clash::Skip {
         return Ok(Pasted::default());
@@ -834,14 +842,14 @@ fn produce_data_object(
     stop: &AtomicBool,
 ) {
     let (_, contents) = formats();
-    let items = match listed_result(data) {
-        Ok(items) => items,
+    let plan = listed_result(data).and_then(|items| try_plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash));
+    let (planned, arrived) = match plan {
+        Ok(plan) => plan,
         Err(e) => {
             let _ = tx.send(StreamEvent::Fatal(format!("{e:#}")));
             return;
         }
     };
-    let (planned, arrived) = plan_with(&items, dest, &|p| p.symlink_metadata().is_ok(), clash);
     if planned.is_empty() && clash == Clash::Skip {
         let _ = tx.send(StreamEvent::Plan { planned: Vec::new(), arrived: Vec::new() });
         let _ = tx.send(StreamEvent::Done);
@@ -1539,6 +1547,32 @@ mod tests {
         for none in ["", ".", r"\", "...", "  ", r".\."] {
             assert_eq!(rel(none), None, "{none:?}");
         }
+    }
+
+    #[test]
+    fn keep_both_never_pastes_into_an_existing_folder_when_every_number_is_taken() {
+        let dest = Path::new("out");
+        let item = |name: &str| Item { name: name.into(), is_dir: false, size: None, modified: None };
+        let items = [item("other.txt"), item(r"Notes\new.txt")];
+        let last = dest.join(r"Notes (9999)");
+        let (planned, tops) = plan(&items, dest, &|p| !p.ends_with("other.txt") && p != last);
+        assert_eq!(planned[1].path, last.join("new.txt"));
+        assert_eq!(tops, [dest.join("other.txt"), last]);
+
+        let (planned, tops) = plan(&items, dest, &|p| !p.ends_with("other.txt"));
+        assert!(planned.is_empty() && tops.is_empty());
+    }
+
+    #[test]
+    fn a_second_attachment_never_reuses_the_first_name_when_all_numbers_are_taken() {
+        let file = Item { name: r"Notes\report.txt".into(), is_dir: false, size: None, modified: None };
+        let items = [file.clone(), file];
+        let dest = Path::new("out");
+        let taken = |_: &Path| true;
+        let err = try_plan_with(&items, dest, &taken, Clash::Replace).unwrap_err();
+        assert_eq!(err.to_string(), crate::tr::tr(rf_core::organize::plan::SkipReason::TooManyClashes.text()));
+        let (planned, tops) = try_plan_with(&items, dest, &taken, Clash::Skip).unwrap();
+        assert!(planned.is_empty() && tops.is_empty());
     }
 
     #[test]
