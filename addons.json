@@ -1776,7 +1776,7 @@
         "https://raw.githubusercontent.com/ixyren/rustybatt/v1.0.0/docs/screenshots/dock_styles.png"
       ],
       "locales": {
-        "es": {
+        "es-ES": {
           "summary": "Monitor nativo en Rust de batería para periféricos inalámbricos en el Dock de rustyfiles con HyperGlass GPU real, alertas personalizadas y cero telemetría.",
           "description": "RustyBatt monitorea ratones, teclados, auriculares, earbuds y mandos inalámbricos (HID, SetupAPI, BLE, XInput, Logitech HID++ 2.0, Razer, Sony DualSense/DS4, GameSir, CompX, SONiX, SteelSeries, Corsair, HyperX, ASUS ROG y base offline usb-ids). Se integra directamente en el Dock de rustyfiles (4 estilos, indicador blanco para dispositivos sin reporte y estado atenuado para desconectados), renderiza HyperGlass real con Direct3D 11 + DirectComposition y 5 sliders en vivo, y sigue look.json en tiempo real. 100% local: sin red, sin telemetría ni auto-actualizador. Registra su AUMID para notificaciones silenciosas en rustyfiles; el autoarranque es opcional.",
           "usage": "Pulsa Abrir para iniciar RustyBatt junto a la bandeja de tu Dock (clic izquierdo abre el panel; clic derecho o engranaje abre Ajustes). Pasa el ratón por una notificación para pausarla indefinidamente. Elige Tema: Auto para seguir look.json o HyperGlass para ajustar los 5 sliders en vivo. Al desinstalar se ejecuta rustybatt.exe --uninstall para cerrar la app y limpiar las claves de registro."
