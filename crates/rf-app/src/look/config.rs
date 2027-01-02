@@ -193,7 +193,12 @@ impl LookSettings {
 pub fn update(cx: &mut App, f: impl FnOnce(&mut LookSettings)) {
     let failed = if let Some(p) = path() {
         let one = CHANGING.lock();
-        let Some((s, saved)) = LookSettings::update_file(&p, f) else { return };
+        let Some((s, saved)) = LookSettings::update_file(&p, f) else {
+            drop(one);
+            // (the file is left as it is, so the switch would seem to do nothing, every time while the file stays broken: say why)
+            let text = format!("{}\n\n{}", t!("DirectLook ayar dosyası okunamadı, bu yüzden değişiklik kaydedilmedi. Dosya başka bir programda açık ya da bozuk olabilir."), p.display());
+            return say(text, cx);
+        };
         drop(one);
         cx.set_global(s);
         saved.err().map(|e| (p, e))
@@ -206,9 +211,14 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut LookSettings)) {
     // (the page reads the file again, so a change that was not written seems to do nothing: say why)
     if let Some((p, e)) = failed {
         let text = format!("{}\n\n{}: {e}", t!("DirectLook ayarları kaydedilemedi. Taşınabilir sürüm, yazılabilir bir klasörde olmalı (Program Files'ın dışında)."), p.display());
-        if let Some(w) = cx.active_window() {
-            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("DirectLook"), text, window, cx));
-        }
+        say(text, cx);
+    }
+}
+
+/// A notice in the window in front, when there is one.
+fn say(text: String, cx: &mut App) {
+    if let Some(w) = cx.active_window() {
+        let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("DirectLook"), text, window, cx));
     }
 }
 

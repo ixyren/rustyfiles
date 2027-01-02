@@ -3973,6 +3973,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock: sol ada", "Dock: left island"),
     ("Dock: orta ada", "Dock: middle island"),
     ("Dock: sağ ada", "Dock: right island"),
+    ("DirectLook ayar dosyası okunamadı, bu yüzden değişiklik kaydedilmedi. Dosya başka bir programda açık ya da bozuk olabilir.", "DirectLook's settings file could not be read, so the change was not saved. Another program may have it open, or it may be damaged."),
     ("DirectLook ayarları kaydedilemedi. Taşınabilir sürüm, yazılabilir bir klasörde olmalı (Program Files'ın dışında).", "DirectLook's settings could not be saved. The portable version must be in a folder it can write to (outside Program Files)."),
     ("Çalışmayan sabit uygulamalar üstte", "Pinned apps that aren't running at the top"),
     ("rustyfiles masaüstü ve simgeleri", "The rustyfiles desktop and its icons"),
