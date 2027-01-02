@@ -1140,15 +1140,22 @@ fn short_of_room(need: u64, sources: &[PathBuf], dir: &Path) -> Option<u64> {
 
 /// Creates the plan's folders parent-first and returns the outermost destination paths that could
 /// not be created, and whether Windows' ransomware protection refused one (`protected`).
-fn make_dirs(dirs: &[PathBuf], threads: usize, mkdir: impl Fn(&Path) -> std::io::Result<()> + Sync) -> (Vec<PathBuf>, bool) {
+fn make_dirs(dirs: &[PathBuf], threads: usize, tracker: &Tracker, mkdir: impl Fn(&Path) -> std::io::Result<()> + Sync) -> (Vec<PathBuf>, bool) {
     let mut order: Vec<_> = dirs.iter().map(|d| (d.components().count(), d.as_path(), None)).collect();
     order.sort_by_key(|d| d.0);
     let mut failed: Vec<PathBuf> = Vec::new();
     let mut blocked = false;
     // Finish each level before starting its children. A folder Windows refused goes to the shell with all its children (issue 3637).
     for level in order.chunk_by_mut(|a, b| a.0 == b.0) {
+        if tracker.stopped() {
+            break;
+        }
         let create = |batch: &mut [(usize, &Path, Option<std::io::Error>)]| {
             for (_, d, error) in batch {
+                // One parent can have thousands of folders. Pause and Cancel also apply between siblings (#9435).
+                if tracker.stopped() {
+                    break;
+                }
                 if !failed.iter().any(|f| d.starts_with(f)) {
                     *error = mkdir(d).err();
                 }
@@ -1254,7 +1261,7 @@ fn run_jobs_with_mkdir(
     already: Vec<(PathBuf, PathBuf)>,
     mkdir: impl Fn(&Path) -> std::io::Result<()> + Sync,
 ) -> Outcome {
-    let (failed_dir_paths, blocked) = make_dirs(&p.dirs, threads, mkdir);
+    let (failed_dir_paths, blocked) = make_dirs(&p.dirs, threads, tracker, mkdir);
     let mut failed_dirs = prune_failed_dirs(&mut p, &failed_dir_paths, &mut journal);
     failed_dirs.append(&mut p.apart);
     if let Some((jr, _)) = journal.as_ref().filter(|_| !p.dirs.is_empty()) {
@@ -1318,7 +1325,6 @@ fn run_jobs_with_mkdir(
     if let Some((jr, _)) = &journal {
         jr.sync();
     }
-    let cancelled = run.cancelled();
     let gone = gone.into_inner().unwrap();
     if gone.is_some() {
         // (the ones not begun any more are not done either)
@@ -1326,7 +1332,10 @@ fn run_jobs_with_mkdir(
     }
     // folder attributes (hidden, read-only, …) once their contents are in (with a drive gone every look at it could take long, and the
     // resumed job does this)
-    for (src, dst) in p.new_dirs.iter().filter(|_| gone.is_none()) {
+    for (src, dst) in &p.new_dirs {
+        if gone.is_some() || tracker.stopped() {
+            break;
+        }
         if let Ok(m) = std::fs::metadata(exact(src)) {
             use std::os::windows::fs::MetadataExt;
             let w = long_path(dst);
@@ -1335,6 +1344,7 @@ fn run_jobs_with_mkdir(
             }
         }
     }
+    let cancelled = run.cancelled();
     let failed: Vec<(PathBuf, PathBuf)> = failed
         .into_inner()
         .unwrap()
@@ -4869,7 +4879,7 @@ mod tests {
         let made = Mutex::new(HashSet::new());
         let workers = Mutex::new(HashMap::new());
         let caller = std::thread::current().id();
-        let (failed, blocked) = make_dirs(&dirs, 16, |d| {
+        let (failed, blocked) = make_dirs(&dirs, 16, &tracker(), |d| {
             let mut seen = made.lock().unwrap();
             if d != root {
                 assert!(seen.contains(d.parent().unwrap()), "the parent of {} must already exist", d.display());
@@ -4895,11 +4905,63 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_while_creating_folders_stops_before_the_next_sibling() {
+        let b = base("cancel-mkdir");
+        let (src, dst) = (b.join("Notes"), b.join("out"));
+        std::fs::create_dir(&dst).unwrap();
+        for name in ["A", "B", "C"] {
+            std::fs::create_dir_all(src.join(name).join("Child")).unwrap();
+        }
+        std::fs::write(src.join("note.txt"), b"original").unwrap();
+        let p = plan(std::slice::from_ref(&src), &dst, false, &Names::new());
+        let top = dst.join("Notes");
+        let t = Arc::new(tracker());
+        let out = run_jobs_with_mkdir(p, &t, 1, None, Vec::new(), |d| {
+            std::fs::create_dir(d)?;
+            if d.parent() == Some(top.as_path()) {
+                t.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        let children: Vec<_> = std::fs::read_dir(&top).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(out.cancelled && out.undo.is_empty() && out.failed.is_empty() && out.failed_dirs.is_empty());
+        assert!(!finish(Transfer::Move, std::slice::from_ref(&src), &dst, &t, out).unwrap());
+        assert_eq!(std::fs::read(src.join("note.txt")).unwrap(), b"original");
+        assert!(!top.join("note.txt").exists());
+        let made_child = children.iter().any(|d| d.join("Child").exists());
+        std::fs::remove_dir_all(b).unwrap();
+        assert_eq!(children.len(), 1);
+        assert!(!made_child);
+    }
+
+    #[test]
+    fn cancelling_parallel_folder_creation_stops_all_workers_before_the_next_level() {
+        let dirs = (0..128).flat_map(|i| {
+            let child = PathBuf::from(i.to_string()).join("Child");
+            [child.join("Next"), child]
+        }).collect();
+        let t = tracker();
+        let made = AtomicUsize::new(0);
+        let next_level = AtomicBool::new(false);
+        let out = run_jobs_with_mkdir(Plan { dirs, ..Default::default() }, &t, 16, None, Vec::new(), |d| {
+            t.cancel.store(true, Ordering::Relaxed);
+            if d.ends_with("Next") {
+                next_level.store(true, Ordering::Relaxed);
+            }
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(!next_level.into_inner());
+        assert!((1..=4).contains(&made.into_inner()), "only the workers already creating a folder can finish one");
+        assert!(out.cancelled && out.failed_dirs.is_empty());
+    }
+
+    #[test]
     fn small_copies_and_slow_drives_create_one_folder_at_a_time() {
         let dirs: Vec<_> = (0..128).map(|i| PathBuf::from(i.to_string()).join("Child")).collect();
         let caller = std::thread::current().id();
         for (count, threads) in [(8, 16), (128, 1), (128, 2)] {
-            let (failed, blocked) = make_dirs(&dirs[..count], threads, |_| {
+            let (failed, blocked) = make_dirs(&dirs[..count], threads, &tracker(), |_| {
                 assert_eq!(std::thread::current().id(), caller);
                 Ok(())
             });
