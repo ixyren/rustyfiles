@@ -1720,7 +1720,7 @@ impl StartView {
                     }
                 }
                 // the question: the keyboard starts on "Hayır"; Enter answers what it is on
-                (PowerMenu::Confirming(_), "left" | "right" | "tab") => {
+                (PowerMenu::Confirming(_), "left" | "right" | "up" | "down" | "tab") => {
                     self.confirm_yes = !self.confirm_yes;
                     cx.stop_propagation();
                     cx.notify();
