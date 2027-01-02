@@ -1089,6 +1089,14 @@ fn box_past_rows(x0: f32, x1: f32, end: f32, width: f32, rtl: bool) -> bool {
     if rtl { width - x1 > end } else { x0 > end }
 }
 
+/// The columns of the List filled column by column that a selection box from `x0` to `x1` touches `(first, last)`, or
+/// `None` when the box lies only beside or between them (issue 9459).
+fn list_cols_in(cols: &[(f32, f32)], x0: f32, x1: f32) -> Option<(usize, usize)> {
+    let first = cols.partition_point(|&(cx0, w)| cx0 + w < x0);
+    let last = cols.partition_point(|&(cx0, _)| cx0 <= x1);
+    (first < last).then(|| (first, last - 1))
+}
+
 /// The selection a box gives: the items under it (`band`) join `base`, or with Ctrl (`toggle`) flip against it (issue 4633).
 fn marquee_selection(base: &HashSet<u32>, band: HashSet<u32>, toggle: bool) -> HashSet<u32> {
     // With no initial selection the box's set is already the result, with or without Ctrl.
@@ -1149,6 +1157,21 @@ mod marquee_ctrl_tests {
         assert_eq!(cols(20., 70., true), None);
         assert_eq!(cols(495., 500., true), None);
         assert_eq!((cols(0., 500., false), cols(0., 500., true)), (Some((0, 3)), Some((0, 3))));
+    }
+
+    #[test]
+    fn list_marquee_selects_only_columns_the_box_touches() {
+        use super::list_cols_in;
+        let cols = [(6., 140.), (150., 180.)];
+        assert_eq!(list_cols_in(&[], 10., 50.), None);
+        assert_eq!(list_cols_in(&cols, 0., 5.), None, "left of the first column");
+        assert_eq!(list_cols_in(&cols, 5., 6.), Some((0, 0)), "touching the left edge of the first column");
+        assert_eq!(list_cols_in(&cols, 20., 100.), Some((0, 0)));
+        assert_eq!(list_cols_in(&cols, 146., 146.), Some((0, 0)), "touching the right edge of the first column");
+        assert_eq!(list_cols_in(&cols, 147., 149.), None, "strictly inside the gap between columns");
+        assert_eq!(list_cols_in(&cols, 140., 160.), Some((0, 1)), "spanning both columns");
+        assert_eq!(list_cols_in(&cols, 330., 400.), Some((1, 1)), "touching the right edge of the last column");
+        assert_eq!(list_cols_in(&cols, 331., 600.), None, "right of the last column");
     }
 
     #[test]
@@ -8948,11 +8971,6 @@ impl FolderView {
         w
     }
 
-    /// The column of the List filled column by column under content x `x` (the nearest one).
-    fn list_col_at(&self, x: f32) -> usize {
-        self.list_cols.partition_point(|&(cx0, w)| cx0 + w < x).min(self.list_cols.len().saturating_sub(1))
-    }
-
     /// Brings the item at `vi` into view after the selection moved by anything but the arrow keys, which call
     /// [`Self::reveal_list_column`] themselves: the same sideways scroll in the List filled column by column, so an item at the
     /// edge has its whole outline, or a row scroll in the other layouts.
@@ -10776,14 +10794,16 @@ impl FolderView {
                     let rows = self.list_rows;
                     let rh = marquee_pitch(contents_h, rows, rh);
                     let (pt, pl) = (LIST_PAD_TOP, LIST_PAD_LEFT);
-                    let end = self.list_cols.last().map_or(0., |&(left, w)| left + w);
-                    if y1 < pt || x1 < pl || x0 > end {
+                    if y1 < pt || x1 < pl {
                         return BandKey::Empty;
                     }
                     let r0 = ((y0 - pt).max(0.0) / rh) as usize;
                     let r1 = (((y1 - pt) / rh) as usize).min(rows - 1);
                     // (a box starting below the last row still names that row of each column it touches, as it always has)
-                    BandKey::Rect { kind: BandKind::List { rows }, r0, r1: r1.max(r0), c0: self.list_col_at(x0), c1: self.list_col_at(x1) }
+                    match list_cols_in(&self.list_cols, x0, x1) {
+                        Some((c0, c1)) => BandKey::Rect { kind: BandKind::List { rows }, r0, r1: r1.max(r0), c0, c1 },
+                        None => BandKey::Empty,
+                    }
                 } else if self.photos() {
                     if y1 < pt || x1 < pl {
                         BandKey::Empty
