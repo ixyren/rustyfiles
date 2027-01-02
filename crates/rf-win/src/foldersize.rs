@@ -661,6 +661,14 @@ struct CacheEntry {
     provisional: bool,
 }
 
+impl CacheEntry {
+    // The background load can finish after a folder was measured. That measurement is newer
+    // than everything in the file, both when making space and when saving again.
+    fn recency(&self) -> (bool, u64) {
+        (!self.provisional, self.seq)
+    }
+}
+
 /// Folders kept in the cache file (the most recently used ones).
 pub const PERSIST_LIMIT: usize = 20_000;
 
@@ -734,14 +742,13 @@ impl FolderSizeCache {
     fn insert_at(&self, dir: &Path, size: FolderSize, mtime: Option<SystemTime>) {
         {
             let mut map = self.map.lock();
-            if map.len() >= self.capacity {
-                // Evict the older half.
-                let mut seqs: Vec<u64> = map.values().map(|e| e.seq).collect();
-                seqs.sort_unstable();
-                let cut = seqs[seqs.len() / 2];
-                map.retain(|_, e| e.seq > cut);
-            }
             map.insert(key(dir), CacheEntry { mtime, size, seq: self.seq.fetch_add(1, Ordering::Relaxed), provisional: false });
+            // Refreshing a known size in a full cache needs no extra space.
+            if map.len() > self.capacity {
+                let mut ages: Vec<_> = map.values().map(CacheEntry::recency).collect();
+                let cut = *ages.select_nth_unstable(map.len() / 2).1;
+                map.retain(|_, e| e.recency() >= cut);
+            }
         }
         self.mark_dirty();
     }
@@ -820,9 +827,9 @@ impl FolderSizeCache {
     /// Writes the `limit` most recently used folders to `path`: into a temporary file next to
     /// it first, then renamed over it, so a crash never leaves half a file.
     pub fn save_to(&self, path: &Path, limit: usize) -> std::io::Result<()> {
-        let mut rows: Vec<(u64, String, FolderSize)> = {
+        let mut rows: Vec<_> = {
             let map = self.map.lock();
-            map.iter().map(|(k, e)| (e.seq, k.clone(), e.size)).collect()
+            map.iter().map(|(k, e)| (e.recency(), k.clone(), e.size)).collect()
         };
         rows.sort_unstable_by_key(|r| r.0);
         let skip = rows.len().saturating_sub(limit);
@@ -863,13 +870,15 @@ impl FolderSizeCache {
         };
         let mut map = self.map.lock();
         let mut taken = 0;
-        // rows are oldest first: when there are more than fit, the newest ones are kept
-        let skip = rows.len().saturating_sub(self.capacity.saturating_sub(map.len()));
-        for (k, size) in rows.into_iter().skip(skip) {
+        // Keep the saved order (#9079). Start at the newest end so a folder already
+        // measured while the file was being read doesn't cost another folder its place.
+        let first = self.seq.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        for (i, (k, size)) in rows.into_iter().enumerate().rev() {
+            if map.len() == self.capacity {
+                break;
+            }
             if let std::collections::hash_map::Entry::Vacant(v) = map.entry(k) {
-                // below everything measured in this run (those start at 1), so the next
-                // eviction takes these first
-                v.insert(CacheEntry { mtime: None, size, seq: 0, provisional: true });
+                v.insert(CacheEntry { mtime: None, size, seq: first + i as u64, provisional: true });
                 taken += 1;
             }
         }
@@ -1412,6 +1421,67 @@ mod tests {
         assert_eq!(load(&lie), 0, "lying count");
         assert_eq!(FolderSizeCache::default().load_from(&path.with_file_name("missing.bin")), 0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn measuring_a_folder_again_keeps_the_other_sizes_in_a_full_cache() {
+        let path = temp_file("refresh-full");
+        let cache = FolderSizeCache::new(16);
+        for i in 0..16 {
+            cache.insert_at(Path::new(&format!("f{i}")), fs(i), None);
+        }
+        cache.save_to(&path, 16).unwrap();
+        let restored = FolderSizeCache::new(16);
+        assert_eq!(restored.load_from(&path), 16);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        for c in [&cache, &restored] {
+            c.insert_at(Path::new(r"F0\"), fs(100), None);
+            assert_eq!(c.last_known(Path::new("f0")), Some(fs(100)));
+            assert!(c.provisional(Path::new("f0")).is_none());
+            for i in 1..16 {
+                assert_eq!(c.last_known(Path::new(&format!("f{i}"))), Some(fs(i)));
+            }
+        }
+    }
+
+    #[test]
+    fn adding_a_folder_after_a_restart_keeps_the_newest_remembered_sizes() {
+        let path = temp_file("keep-newest");
+        let first = FolderSizeCache::new(16);
+        for i in 0..16 {
+            first.insert_at(Path::new(&format!("f{i}")), fs(i), None);
+        }
+        first.save_to(&path, 16).unwrap();
+        let cache = FolderSizeCache::new(16);
+        assert_eq!(cache.load_from(&path), 16);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        cache.insert_at(Path::new("new"), fs(100), None);
+        for i in 0..16 {
+            assert_eq!(cache.provisional(Path::new(&format!("f{i}"))), (i >= 8).then(|| fs(i)));
+        }
+        assert_eq!(cache.last_known(Path::new("new")), Some(fs(100)));
+    }
+
+    #[test]
+    fn a_size_measured_before_loading_the_cache_stays_newer_than_the_saved_sizes() {
+        let path = temp_file("measured-first");
+        let first = FolderSizeCache::new(16);
+        for i in 0..16 {
+            first.insert_at(Path::new(&format!("f{i}")), fs(i), None);
+        }
+        first.save_to(&path, 16).unwrap();
+        let cache = FolderSizeCache::new(16);
+        cache.insert_at(Path::new("f15"), fs(100), None);
+        let loaded = cache.load_from(&path);
+        cache.save_to(&path, 3).unwrap();
+        let next = FolderSizeCache::new(16);
+        assert_eq!(next.load_from(&path), 3);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(loaded, 15);
+        assert_eq!(cache.provisional(Path::new("f0")), Some(fs(0)));
+        assert_eq!(next.provisional(Path::new("f15")), Some(fs(100)));
+        assert_eq!(next.provisional(Path::new("f14")), Some(fs(14)));
+        assert_eq!(next.provisional(Path::new("f13")), Some(fs(13)));
     }
 
     #[test]
